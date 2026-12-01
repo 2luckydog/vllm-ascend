@@ -108,6 +108,10 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
+        # The o_proj prefetch is submitted earlier, in
+        # AscendSFAImpl._execute_sparse_flash_attention_process, so it also
+        # overlaps the sparse attention kernel. Only await it here.
+        prefetch_plan = getattr(layer, "_o_proj_weight_prefetch", None)
         if isinstance(x, PreparedLinearInput):
             x = x.quantized
         elif x.dtype != torch.int8:
@@ -118,6 +122,10 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
                 layer.aclnn_input_scale_reciprocal,
                 layer.aclnn_input_offset,
             )
+
+        # Wait after quantization, immediately before the weight consumer.
+        if prefetch_plan is not None:
+            prefetch_plan.wait()
 
         quant_bias = layer.quant_bias if tp_rank == 0 else None
 

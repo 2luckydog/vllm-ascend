@@ -420,6 +420,16 @@ class Glm5NextDecoderLayer(nn.Module):
         # hc_post inputs (its ffn-pre outputs); apply the existing HcPost and
         # HcPre kernels before attention. Layer 0 has no incoming state.
         x = hidden_states
+        # Weight prefetch producer for this layer's KDA in_proj. The following
+        # HcPost + HcPre + RmsNorm + SP all-gather stretch is the last part of
+        # the layer without any weight stream (~55us, aic_mte2 only ~2us), which
+        # is exactly the window used to stage the 52.6MB fused qkvbfg weight.
+        in_proj_prefetch = getattr(self.self_attn, "_kda_in_proj_prefetch", None)
+        if in_proj_prefetch is None:
+            # SFA layer: fused_qkv_a_proj uses the same window.
+            in_proj_prefetch = getattr(self.self_attn, "_direct_weight_prefetch_in", None)
+        if in_proj_prefetch is not None:
+            in_proj_prefetch.submit(x)
         if post is None:
             if self.layer_idx == 0:
                 x = hc_expand(x, self.n)

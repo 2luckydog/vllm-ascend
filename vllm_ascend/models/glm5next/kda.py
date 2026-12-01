@@ -282,6 +282,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         positions: torch.Tensor,
     ) -> torch.Tensor:
         num_tokens = hidden_states.size(0)
+        # Weight prefetch consumer: the fused qkvbfg weight of this layer was
+        # staged in the decoder layer's hc_post_pre / SP all-gather window.
+        in_proj_prefetch = getattr(self, "_kda_in_proj_prefetch", None)
+        if in_proj_prefetch is not None:
+            in_proj_prefetch.wait()
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]
         qkv, beta_raw, f_a, g_a = projected.split(
@@ -307,6 +312,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
         g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
+        # o_proj prefetch producer: submitted only after this layer's own
+        # 52.6MB qkvbfg weight stream finished, so the 16.8MB o_proj weight is
+        # not evicted from L2 before it is consumed. The recurrent-attention
+        # kernel below is the overlap window.
+        o_proj_prefetch = getattr(self, "_kda_o_proj_prefetch", None)
+        if o_proj_prefetch is not None:
+            o_proj_prefetch.submit(g2)
+
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),
             dtype=hidden_states.dtype,
@@ -324,6 +337,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return self._finalize_o_proj(core_attn_out)
 
     def _finalize_o_proj(self, attn_output: torch.Tensor) -> torch.Tensor:
+        o_proj_prefetch = getattr(self, "_kda_o_proj_prefetch", None)
+        if o_proj_prefetch is not None:
+            o_proj_prefetch.wait()
         if not oproj_tp_enable():
             return self.o_proj(attn_output)[0]
         group = get_otp_group()

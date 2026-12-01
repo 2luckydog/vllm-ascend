@@ -760,6 +760,11 @@ class AscendSharedExperts:
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
+            # The shared down projection is the producer boundary for the next
+            # layer's Direct weights: prefetch them while routed MoE still runs.
+            prefetch_plan = getattr(self, "_direct_weight_prefetch_out", None)
+            if prefetch_plan is not None:
+                prefetch_plan.submit(shared_out)
             if self.multistream_overlap and mode is SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY:
                 self._wait_for_milestone(
                     milestones.routed_finalize_done,

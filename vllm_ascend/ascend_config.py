@@ -538,6 +538,13 @@ class AscendConfig:
                 "topk_buffer_size": -1,
                 "dram_size_per_dp_GB": 110,
                 "keep_device_kv_cache": false
+            },
+            "weight_prefetch_config": {
+                "enabled": false,
+                "wd_qkv_max_prefetch_bytes": 16777216,
+                "o_proj_max_prefetch_bytes": 0,
+                "kda_in_proj_max_prefetch_bytes": 0,
+                "kda_o_proj_max_prefetch_bytes": 16777216
             }
         }
 
@@ -630,6 +637,8 @@ class AscendConfig:
     dynamic_spec_config: DynamicSpecConfig = dataclasses.field(default_factory=lambda: DynamicSpecConfig())
     # Still factory-injected: construction depends on vllm_config.
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
+    # Defaulted so direct constructions in tests/benchmarks stay valid.
+    weight_prefetch_config: Any = dataclasses.field(default_factory=lambda: WeightPrefetchConfig(), kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
@@ -1771,6 +1780,62 @@ class SparseKVOffloadConfig:
             )
 
 
+class WeightPrefetchConfig:
+    """Experimental target/MTP weight prefetch for GLM decode.
+
+    Byte limits are per prefetch class; 0 disables that class. Zero defaults for
+    everything except ``wd_qkv`` preserve the original wd_qkv-only behaviour.
+    """
+
+    _FIELDS = {
+        "enabled",
+        "max_prefetch_bytes",
+        "wd_qkv_max_prefetch_bytes",
+        "o_proj_max_prefetch_bytes",
+        "kda_in_proj_max_prefetch_bytes",
+        "kda_o_proj_max_prefetch_bytes",
+    }
+
+    def __init__(self, config: dict[str, Any] | None = None):
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            raise TypeError("weight_prefetch_config must be a dict")
+        unknown = config.keys() - self._FIELDS
+        if unknown:
+            raise ValueError(f"Unknown weight_prefetch_config options: {sorted(unknown)}")
+        self.enabled = config.get("enabled", False)
+        if "max_prefetch_bytes" in config and "wd_qkv_max_prefetch_bytes" in config:
+            raise ValueError("Specify only wd_qkv_max_prefetch_bytes, not both old and new names")
+        self.wd_qkv_max_prefetch_bytes = config.get(
+            "wd_qkv_max_prefetch_bytes", config.get("max_prefetch_bytes", 0)
+        )
+        # Backwards-compatible alias used by the first version of the feature.
+        self.max_prefetch_bytes = self.wd_qkv_max_prefetch_bytes
+        self.o_proj_max_prefetch_bytes = config.get("o_proj_max_prefetch_bytes", 0)
+        # KDA cross-layer input projection (bf16 ~50.1MiB). Fits the on-chip L2
+        # as a whole (Ascend910_9362 reports L2_cache_size = 168MiB), but the
+        # routed-expert weight stream in the same window evicts part of it.
+        self.kda_in_proj_max_prefetch_bytes = config.get("kda_in_proj_max_prefetch_bytes", 0)
+        # KDA same-layer o_proj (bf16 16MiB, fully L2-resident, lowest pollution).
+        self.kda_o_proj_max_prefetch_bytes = config.get("kda_o_proj_max_prefetch_bytes", 16 * 1024 * 1024)
+        if not isinstance(self.enabled, bool):
+            raise TypeError("weight_prefetch_config.enabled must be a bool")
+        for name in (
+            "wd_qkv_max_prefetch_bytes",
+            "o_proj_max_prefetch_bytes",
+            "kda_in_proj_max_prefetch_bytes",
+            "kda_o_proj_max_prefetch_bytes",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"weight_prefetch_config.{name} must be a non-negative int")
+
+    @classmethod
+    def from_additional_config(cls, user_config: Any) -> "WeightPrefetchConfig":
+        return cls(user_config)
+
+
 _ASCEND_CONFIG: AscendConfig | None = None
 # Identity key for the singleton cache: the vllm_config that initialized it.
 # Private module state (not a field on AscendConfig) — replaces the former
@@ -1839,6 +1904,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         vllm_config, additional_config.get("sparse_kv_offload_config", {})
     )
     kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
+    weight_prefetch = WeightPrefetchConfig.from_additional_config(
+        additional_config.get("weight_prefetch_config", {})
+    )
     # dump_config: keep the mutual-exclusion / materialize logic as a factory
     # pre-step; the resolved path is passed as the dump_config_path field.
     dump_config_path = AscendConfig._resolve_dump_config_path(additional_config)
@@ -1862,6 +1930,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # injected fields (factory passes explicitly; a copy in additional_config would conflict)
         "scheduler_config",
         "sparse_kv_offload_config",
+        "weight_prefetch_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
         "kvpp_config",
@@ -1908,6 +1977,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config = AscendConfig(  # type: ignore[call-arg]
         scheduler_config=sched,
         sparse_kv_offload_config=sparse_kv,
+        weight_prefetch_config=weight_prefetch,
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
         **kwargs,

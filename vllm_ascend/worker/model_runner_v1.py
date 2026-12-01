@@ -4476,6 +4476,16 @@ class NPUModelRunner(GPUModelRunner):
         logger.info("Loading model weights took %.4f GB", m.consumed_memory / float(2**30))
 
         get_offloader().post_init()
+
+        prefetch_config = getattr(self.ascend_config, "weight_prefetch_config", None)
+        if prefetch_config is not None and prefetch_config.enabled:
+            # Bind transformed weights before any graph warmup/capture.
+            from vllm_ascend.weight_prefetch import bind_direct_weight_prefetch
+
+            self.direct_weight_prefetch_plans = bind_direct_weight_prefetch(
+                self.model, self.vllm_config, prefetch_config
+            )
+
         if self.sparse_kv_offload_enabled and self.sparse_kv_offload_config.use_fused_copy_sfa:
             from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
 

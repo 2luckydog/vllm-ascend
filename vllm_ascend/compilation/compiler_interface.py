@@ -276,6 +276,29 @@ class AscendCompiler(CompilerInterface):
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
         }
+        prefetch_config = getattr(get_ascend_config(), "weight_prefetch_config", None)
+        if prefetch_config is not None and prefetch_config.enabled:
+            factors["weight_prefetch_config"] = (
+                True,
+                prefetch_config.wd_qkv_max_prefetch_bytes,
+                prefetch_config.o_proj_max_prefetch_bytes,
+                prefetch_config.kda_in_proj_max_prefetch_bytes,
+                prefetch_config.kda_o_proj_max_prefetch_bytes,
+            )
+            if prefetch_config.wd_qkv_max_prefetch_bytes > 0:
+                # v2: submitted at the decoder-layer entry (hc_post_pre), not
+                # on the previous layer's shared-expert stream.
+                factors["sfa_qkv_prefetch_stage"] = "layer_entry_hc_post_pre_v2"
+            if prefetch_config.o_proj_max_prefetch_bytes > 0:
+                # v4: binds every W8A8 flavour (static / PD-mixed / dynamic) and
+                # waits in _finalize_o_proj, so cached graphs must be rebuilt.
+                factors["o_proj_prefetch_stage"] = "sparse_attention_core_v5"
+            if prefetch_config.kda_in_proj_max_prefetch_bytes > 0:
+                # v2: submitted at the decoder-layer entry (hc_post_pre), not
+                # before the previous layer's routed-expert combine.
+                factors["kda_in_proj_prefetch_stage"] = "layer_entry_hc_post_pre_to_in_proj_v2"
+            if prefetch_config.kda_o_proj_max_prefetch_bytes > 0:
+                factors["kda_o_proj_prefetch_stage"] = "g_b_proj_to_recurrent_attn_to_o_proj_v1"
         logger.info("AscendCompiler hash factors: %s", factors)
         return sha256(str(factors).encode(), usedforsecurity=False).hexdigest()[:10]
 

@@ -1541,6 +1541,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
+        # Weight prefetch joins here: the previous layer's shared-expert window
+        # issued a prefetch for this layer's transformed MLA weights.
+        prefetch_plan = getattr(self, "_direct_weight_prefetch_in", None)
+        if prefetch_plan is not None:
+            prefetch_plan.wait()
         torch.ops._C_ascend.mla_preprocess(
             hidden_states,
             self.wd_qkv,
@@ -1652,6 +1657,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         actual_seq_lengths_key,
         block_table=None,
     ):
+        # SFA o_proj prefetch: submit before the sparse attention kernel so it
+        # overlaps the kernel itself plus V-up and the input quantization,
+        # instead of only the ~4us quantization window after V-up.
+        o_proj_prefetch = getattr(self, "_o_proj_weight_prefetch", None)
+        if o_proj_prefetch is not None:
+            o_proj_prefetch.submit(ql_nope)
         if self.enable_sparse_sfa_turboquant:
             attn_out, _, _ = self._turboquant_sfa(
                 self._tq_rotate_query(ql_nope, q_pe),
@@ -1783,6 +1794,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         output: torch.Tensor,
         gather_full_o_proj: bool,
     ) -> torch.Tensor:
+        # The o_proj prefetch is submitted before the sparse attention kernel.
+        # Waiting here keeps the pairing independent of the quantization scheme
+        # (static / PD-mixed / dynamic all reach this call).
+        o_proj_prefetch = getattr(self, "_o_proj_weight_prefetch", None)
+        if o_proj_prefetch is not None:
+            o_proj_prefetch.wait()
         if not oproj_tp_enable():
             output[...] = self.o_proj(attn_output)[0]
             return output
@@ -2038,6 +2055,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         # native
         else:
             assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
+            # Native GLM-5.3-Flash qkv projection: join the adjacent-layer
+            # weight prefetch issued on the previous layer's shared-expert stream.
+            prefetch_plan = getattr(self, "_direct_weight_prefetch_in", None)
+            if prefetch_plan is not None:
+                prefetch_plan.wait()
             qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
             q_c, kv_no_split = qkv_lora.split(
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
